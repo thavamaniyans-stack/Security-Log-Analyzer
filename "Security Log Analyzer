@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Security Log Analyzer
+Parses Linux SSH/auth logs and web-server access logs and flags:
+  * brute-force login attempts      * logins after repeated failures
+  * invalid-user probing            * sudo / privilege escalation
+  * SQL injection, XSS, path traversal in web requests
+Usage:
+  python security_log_analyzer.py --auth sample_logs/auth.log --web sample_logs/access.log
+  python security_log_analyzer.py --auth /var/log/auth.log --threshold 5 --json report.json
+"""
+import argparse, json, re
+from collections import defaultdict, Counter
+from datetime import datetime
+
+AUTH_FAIL = re.compile(r"(?P<ts>\w{3}\s+\d+\s[\d:]{8}).*Failed password for (?:invalid user )?(?P<user>\S+) from (?P<ip>[\d.]+)")
+AUTH_OK = re.compile(r"(?P<ts>\w{3}\s+\d+\s[\d:]{8}).*Accepted \w+ for (?P<user>\S+) from (?P<ip>[\d.]+)")
+INVALID = re.compile(r"Invalid user (?P<user>\S+) from (?P<ip>[\d.]+)")
+SUDO = re.compile(r"(?P<ts>\w{3}\s+\d+\s[\d:]{8}).*sudo:\s+(?P<user>\S+)\s*:.*COMMAND=(?P<cmd>.*)")
+WEB = re.compile(r'(?P<ip>[\d.]+) \S+ \S+ \[(?P<ts>[^\]]+)\] "(?P<method>\w+) (?P<path>\S+)[^"]*" (?P<status>\d{3})')
+ATTACKS = {
+    "SQL Injection": re.compile(r"(union(\s|%20|\+)+select|or(\s|%20|\+)+1=1|'--|sleep\(|drop(\s|%20|\+)+table)", re.I),
+    "XSS": re.compile(r"(<script|%3Cscript|onerror=|javascript:)", re.I),
+    "Path Traversal": re.compile(r"(\.\./|%2e%2e%2f|/etc/passwd)", re.I),
+}
+
+def parse_ts(s):
+    return datetime.strptime(f"{datetime.now().year} {' '.join(s.split())}", "%Y %b %d %H:%M:%S")
+
+def analyze_auth(path, threshold):
+    fails, ok, alerts = defaultdict(list), [], []
+    users_by_ip, sudo = defaultdict(set), []
+    with open(path, errors="ignore") as f:
+        for line in f:
+            if m := AUTH_FAIL.search(line):
+                fails[m["ip"]].append(parse_ts(m["ts"])); users_by_ip[m["ip"]].add(m["user"])
+            elif m := AUTH_OK.search(line):
+                ok.append((parse_ts(m["ts"]), m["user"], m["ip"]))
+            elif m := SUDO.search(line):
+                sudo.append((m["ts"], m["user"], m["cmd"].strip()))
+            if m := INVALID.search(line):
+                users_by_ip[m["ip"]].add(m["user"])
+    for ip, times in fails.items():
+        if len(times) >= threshold:
+            alerts.append({"severity": "HIGH", "type": "Brute force", "ip": ip,
+                           "detail": f"{len(times)} failed logins, users tried: {', '.join(sorted(users_by_ip[ip]))}"})
+        for t, user, oip in ok:
+            if oip == ip and len(times) >= threshold and t >= times[0]:
+                alerts.append({"severity": "CRITICAL", "type": "Login after brute force", "ip": ip,
+                               "detail": f"Successful login as '{user}' after {len(times)} failures"})
+    for ts, user, cmd in sudo:
+        if any(k in cmd for k in ("/bin/bash", "/bin/sh", "passwd", "useradd", "visudo")):
+            alerts.append({"severity": "MEDIUM", "type": "Privilege escalation", "ip": "-",
+                           "detail": f"{user} ran sudo: {cmd} at {ts}"})
+    return alerts
+
+def analyze_web(path):
+    alerts, hits = [], Counter()
+    with open(path, errors="ignore") as f:
+        for line in f:
+            m = WEB.search(line)
+            if not m:
+                continue
+            for name, rx in ATTACKS.items():
+                if rx.search(m["path"]):
+                    hits[(m["ip"], name)] += 1
+    for (ip, name), n in hits.items():
+        alerts.append({"severity": "HIGH", "type": name, "ip": ip, "detail": f"{n} suspicious request(s)"})
+    return alerts
+
+def main():
+    ap = argparse.ArgumentParser(description="Security Log Analyzer")
+    ap.add_argument("--auth", help="SSH/auth log file")
+    ap.add_argument("--web", help="Web access log file")
+    ap.add_argument("--threshold", type=int, default=5, help="failed logins before brute-force alert")
+    ap.add_argument("--json", help="write report to JSON file")
+    a = ap.parse_args()
+    if not (a.auth or a.web):
+        ap.error("provide --auth and/or --web")
+    alerts = []
+    if a.auth:
+        alerts += analyze_auth(a.auth, a.threshold)
+    if a.web:
+        alerts += analyze_web(a.web)
+    order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}
+    alerts.sort(key=lambda x: order[x["severity"]])
+    print(f"\n=== Security Log Analyzer Report: {len(alerts)} alert(s) ===")
+    for x in alerts:
+        print(f"[{x['severity']:<8}] {x['type']:<24} IP={x['ip']:<16} {x['detail']}")
+    if a.json:
+        with open(a.json, "w") as f:
+            json.dump(alerts, f, indent=2)
+        print(f"\nReport saved to {a.json}")
+
+if __name__ == "__main__":
+    main()
